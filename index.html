@@ -1595,12 +1595,16 @@ async function generateQuestions(append = false) {
     /* ----------------------------------------------------------
        Gemini API — gemini-2.0-flash, gọi trực tiếp từ browser
        ---------------------------------------------------------- */
-    // Thử lần lượt các model cho đến khi thành công
-    // Thử lần lượt — model đầu tiên hoạt động sẽ được dùng
-    const MODELS = [
-      "gemini-2.0-flash",           // ổn định, hỗ trợ responseSchema
-      "gemini-2.0-flash-exp",       // bản thử nghiệm nếu stable chưa có
-      "gemini-1.5-flash-latest",    // fallback thế hệ trước
+    // Danh sách endpoint + model thử lần lượt — cái nào phản hồi được dùng
+    const CANDIDATES = [
+      // v1 (stable) — nhiều model hỗ trợ nhất
+      { ver: "v1",    model: "gemini-1.5-flash" },
+      { ver: "v1",    model: "gemini-1.5-flash-001" },
+      { ver: "v1",    model: "gemini-1.5-pro" },
+      // v1beta — model mới hơn
+      { ver: "v1beta", model: "gemini-2.0-flash" },
+      { ver: "v1beta", model: "gemini-2.0-flash-exp" },
+      { ver: "v1beta", model: "gemini-1.5-flash-latest" },
     ];
 
     const systemInstruction =
@@ -1609,52 +1613,50 @@ async function generateQuestions(append = false) {
       `"c" là số nguyên 0-3 chỉ vị trí đáp án đúng trong mảng opts. ` +
       `opts là mảng đúng 4 chuỗi, không có tiền tố A. B. C. D.`;
 
-    const responseSchema = {
-      type: "object",
-      properties: {
-        questions: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              q:       { type: "string" },
-              opts:    { type: "array", items: { type: "string" } },
-              c:       { type: "integer" },
-              explain: { type: "string" }
-            },
-            required: ["q", "opts", "c"]
-          }
-        }
-      },
-      required: ["questions"]
-    };
+    let response = null, usedModel = "";
 
-    let response = null;
-    let usedModel = "";
-    for (const model of MODELS) {
+    for (const { ver, model } of CANDIDATES) {
       try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/${ver}/models/${model}:generateContent?key=${apiKey}`;
+        console.log(`Thử: ${ver}/${model}...`);
+
+        const body = {
+          system_instruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.7, maxOutputTokens: 4000 }
+        };
+
+        // Thêm responseMimeType chỉ trên v1beta (v1 không hỗ trợ responseSchema)
+        if (ver === "v1beta") {
+          body.generationConfig.responseMimeType = "application/json";
+        }
+
         const r = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: systemInstruction }] },
-            contents: [{ role: "user", parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0.7,
-              maxOutputTokens: 4000,
-              responseMimeType: "application/json",
-              responseSchema: responseSchema
-            }
-          })
+          body: JSON.stringify(body)
         });
-        if (r.ok) { response = r; usedModel = model; break; }
-        if (r.status === 400) { response = r; usedModel = model; break; } // lỗi nội dung, không phải lỗi model
-        console.warn(`⚠️ Model ${model} → HTTP ${r.status}, thử model tiếp...`);
-      } catch(e) { console.warn(`⚠️ Model ${model} lỗi mạng:`, e.message); }
+
+        // 404 = model không tồn tại trên API này → thử tiếp
+        if (r.status === 404) {
+          console.warn(`⚠️ ${ver}/${model} → 404, thử tiếp...`);
+          continue;
+        }
+        // Bất kỳ status nào khác (200, 400, 429, 500...) → đã kết nối được, dừng vòng lặp
+        response = r; usedModel = `${ver}/${model}`; break;
+
+      } catch(e) {
+        console.warn(`⚠️ ${model} lỗi mạng:`, e.message);
+      }
     }
-    if (!response) throw new Error("Không kết nối được Gemini API. Kiểm tra API Key và kết nối mạng.");
-    console.log("✅ Dùng model:", usedModel);
+
+    if (!response) throw new Error(
+      "Không kết nối được Gemini API. Kiểm tra:\n" +
+      "1. API Key đúng và còn hiệu lực\n" +
+      "2. Kết nối internet ổn định\n" +
+      "3. Không bị firewall chặn googleapis.com"
+    );
+    console.log("✅ Kết nối thành công:", usedModel);
 
     /* ----------------------------------------------------------
        Kiểm tra HTTP status
