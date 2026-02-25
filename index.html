@@ -1595,16 +1595,20 @@ async function generateQuestions(append = false) {
     /* ----------------------------------------------------------
        Gemini API — gemini-2.0-flash, gọi trực tiếp từ browser
        ---------------------------------------------------------- */
-    const GEMINI_URL =
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
+    // Thử lần lượt các model cho đến khi thành công
+    // Thử lần lượt — model đầu tiên hoạt động sẽ được dùng
+    const MODELS = [
+      "gemini-2.0-flash",           // ổn định, hỗ trợ responseSchema
+      "gemini-2.0-flash-exp",       // bản thử nghiệm nếu stable chưa có
+      "gemini-1.5-flash-latest",    // fallback thế hệ trước
+    ];
 
     const systemInstruction =
       `Bạn là chuyên gia giáo dục THCS Việt Nam. ` +
-      `Tạo câu hỏi trắc nghiệm 4 lựa chọn đúng chương trình THCS Việt Nam. ` +
-      `"c" là số nguyên 0, 1, 2 hoặc 3 — chỉ vị trí đáp án đúng trong mảng opts. ` +
-      `opts là mảng 4 chuỗi, không có tiền tố A. B. C. D.`;
+      `Tạo câu hỏi trắc nghiệm đúng chương trình THCS. ` +
+      `"c" là số nguyên 0-3 chỉ vị trí đáp án đúng trong mảng opts. ` +
+      `opts là mảng đúng 4 chuỗi, không có tiền tố A. B. C. D.`;
 
-    // responseSchema giúp Gemini luôn trả về đúng cấu trúc JSON
     const responseSchema = {
       type: "object",
       properties: {
@@ -1614,8 +1618,8 @@ async function generateQuestions(append = false) {
             type: "object",
             properties: {
               q:       { type: "string" },
-              opts:    { type: "array", items: { type: "string" }, minItems: 4, maxItems: 4 },
-              c:       { type: "integer", minimum: 0, maximum: 3 },
+              opts:    { type: "array", items: { type: "string" } },
+              c:       { type: "integer" },
               explain: { type: "string" }
             },
             required: ["q", "opts", "c"]
@@ -1625,20 +1629,32 @@ async function generateQuestions(append = false) {
       required: ["questions"]
     };
 
-    const response = await fetch(GEMINI_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.7,
-          maxOutputTokens: 4000,
-          responseMimeType: "application/json",
-          responseSchema: responseSchema
-        }
-      })
-    });
+    let response = null;
+    let usedModel = "";
+    for (const model of MODELS) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        const r = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: systemInstruction }] },
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.7,
+              maxOutputTokens: 4000,
+              responseMimeType: "application/json",
+              responseSchema: responseSchema
+            }
+          })
+        });
+        if (r.ok) { response = r; usedModel = model; break; }
+        if (r.status === 400) { response = r; usedModel = model; break; } // lỗi nội dung, không phải lỗi model
+        console.warn(`⚠️ Model ${model} → HTTP ${r.status}, thử model tiếp...`);
+      } catch(e) { console.warn(`⚠️ Model ${model} lỗi mạng:`, e.message); }
+    }
+    if (!response) throw new Error("Không kết nối được Gemini API. Kiểm tra API Key và kết nối mạng.");
+    console.log("✅ Dùng model:", usedModel);
 
     /* ----------------------------------------------------------
        Kiểm tra HTTP status
@@ -1656,8 +1672,6 @@ async function generateQuestions(append = false) {
     const data = await response.json();
     console.log("Gemini raw response:", JSON.stringify(data).slice(0, 300));
 
-    // Khi dùng responseMimeType="application/json" + responseSchema,
-    // Gemini trả JSON trong parts[0].text dưới dạng string đã được parse sẵn
     const part = data?.candidates?.[0]?.content?.parts?.[0];
     const finishReason = data?.candidates?.[0]?.finishReason;
 
@@ -1676,7 +1690,7 @@ async function generateQuestions(append = false) {
        ---------------------------------------------------------- */
     let parsed = null;
 
-    // Cách 1: parse thẳng (Gemini với responseSchema trả JSON string)
+    // Cách 1: parse thẳng JSON
     try { parsed = JSON.parse(raw.trim()); } catch (_) {}
 
     // Cách 2: raw đã là object (Gemini đôi khi trả object trực tiếp)
